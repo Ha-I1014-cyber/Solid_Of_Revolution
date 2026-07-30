@@ -46,8 +46,10 @@ L = {
     "err_range": ("積分区間が不正です (a < b にしてください)"
                   if JP else "invalid interval (need a < b)"),
     "err_value": "値を計算できません: %s" if JP else "cannot evaluate: %s",
-    "err_inf": ("区間内に発散する点があります"
-                if JP else "function diverges in the interval"),
+    "err_inf": ("x = %.4g で発散します" if JP
+                else "diverges at x = %.4g"),
+    "note_hole": ("x = %.4g は極限値 %.6g で補完" if JP
+                  else "x = %.4g filled with limit %.6g"),
     "note_y": ("※ y軸まわりは a >= 0 を想定"
                if JP else "note: y-axis mode assumes a >= 0"),
 }
@@ -58,11 +60,63 @@ def parse_expr(text):
     expr = sp.sympify(text.replace("^", "**"), locals={"x": X})
     f = sp.lambdify(X, expr, "numpy")
 
-    def safe_f(u):
-        val = f(u)
+    def raw_f(u):
+        with np.errstate(all="ignore"):
+            val = f(u)
         return np.broadcast_to(np.asarray(val, dtype=float), np.shape(u)).copy()
 
-    return expr, safe_f
+    return expr, Curve(expr, raw_f)
+
+
+class Curve:
+    """関数の値を返す。除去可能な特異点は sympy の極限で埋める"""
+
+    MAX_HOLES = 8   # 極限を取る点数の上限
+
+    def __init__(self, expr, raw_f):
+        self.expr = expr
+        self.raw_f = raw_f
+        self.cache = {}       # 特異点 -> 極限値 (None は発散)
+        self.filled = []      # 直近の評価で埋めた点
+
+    def limit_at(self, x0):
+        """x0 における極限。発散または判定不能なら None"""
+        if x0 in self.cache:
+            return self.cache[x0]
+        val = None
+        try:
+            lim = sp.limit(self.expr, X, sp.Float(x0))
+            if lim.is_finite:
+                val = float(lim)
+        except Exception:
+            val = None
+        self.cache[x0] = val
+        return val
+
+    def __call__(self, u):
+        vals = self.raw_f(u)
+        bad = ~np.isfinite(vals)
+        self.filled = []
+        if not bad.any():
+            return vals
+        holes = np.unique(np.asarray(u)[bad])
+        if len(holes) > self.MAX_HOLES:
+            raise Diverges(holes[0])
+        for x0 in holes:
+            lim = self.limit_at(float(x0))
+            if lim is None:
+                raise Diverges(float(x0))
+            vals[np.asarray(u) == x0] = lim
+            self.filled.append((float(x0), lim))
+        return vals
+
+
+class Diverges(Exception):
+    """区間内に真の発散がある"""
+
+    def __init__(self, x0):
+        super().__init__(str(x0))
+        self.x0 = x0
 
 
 def make_surface(f, a, b, axis, theta_max):
@@ -175,15 +229,15 @@ class App:
         theta = max(self.theta, 1e-3)
         try:
             Xs, Ys, Zs = make_surface(f, self.a, self.b, self.axis, theta)
+        except Diverges as e:
+            self.msg.set_text(L["err_inf"] % e.x0)
+            self.fig.canvas.draw_idle()
+            return
         except Exception as e:
             self.msg.set_text(L["err_value"] % e)
             self.fig.canvas.draw_idle()
             return
-
-        if not np.all(np.isfinite(Xs) & np.isfinite(Ys) & np.isfinite(Zs)):
-            self.msg.set_text(L["err_inf"])
-            self.fig.canvas.draw_idle()
-            return
+        holes = list(f.filled)
 
         self.ax3d.plot_surface(Xs, Ys, Zs, rstride=3, cstride=3,
                                cmap="viridis", alpha=0.85,
@@ -206,7 +260,12 @@ class App:
         self.ax3d.set_ylabel("Y")
         self.ax3d.set_zlabel("Z")
 
-        v_num = volume(f, self.a, self.b, self.axis)
+        try:
+            v_num = volume(f, self.a, self.b, self.axis)
+        except Diverges as e:
+            self.msg.set_text(L["err_inf"] % e.x0)
+            self.fig.canvas.draw_idle()
+            return
         v_exact = exact_volume(expr, sp.Float(self.a), sp.Float(self.b), self.axis)
         lines = [L["vol_num"] % v_num]
         if v_exact is not None:
@@ -217,6 +276,8 @@ class App:
             lines.append("V = 2π∫ x·f(x) dx")
             if self.a < 0:
                 lines.append(L["note_y"])
+        for x0, val in holes:
+            lines.append(L["note_hole"] % (x0, val))
         self.msg.set_text("\n".join(lines))
         self.fig.canvas.draw_idle()
 
